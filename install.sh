@@ -9,7 +9,7 @@ set -euo pipefail
 INSTALL_BIN="/usr/local/bin"
 CONF_DIR="/etc/docker-firewall"
 SYSTEMD_DIR="/etc/systemd/system"
-REPO_URL="https://raw.githubusercontent.com/neurodental/docker-firewall/main"
+REPO_URL="https://raw.githubusercontent.com/aeabdelhak/docker-firewall/main"
 VERSION="1.0.0"
 
 # ─── Colors ───────────────────────────────────────────────────────────────────
