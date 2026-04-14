@@ -1,0 +1,16 @@
+[Unit]
+Description=Docker Firewall Event Listener — re-apply rules on container restart
+Documentation=https://github.com/neurodental/docker-firewall
+After=docker.service docker-firewall.service
+Requires=docker.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=5
+ExecStart=/usr/local/bin/docker-fw-watch
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# docker-fw-watch — listens for Docker start events and re-applies firewall rules
+# Installed to /usr/local/bin/docker-fw-watch by the installer
+
+set -euo pipefail
+
+LOG_PREFIX="[docker-fw-watch]"
+
+log() {
+  echo "$LOG_PREFIX $*" | systemd-cat -t docker-fw-watch -p info 2>/dev/null || \
+    echo "$LOG_PREFIX $*"
+}
+
+log "Starting Docker event listener..."
+
+# Listen for container start/restart events
+docker events \
+  --filter 'type=container' \
+  --filter 'event=start' \
+  --filter 'event=restart' \
+  --format '{{.Time}} {{.Actor.Attributes.name}} {{.Action}}' | \
+while read -r ts container_name action; do
+  log "Container ${container_name} ${action} — re-applying firewall rules"
+  # Small delay to let Docker assign the new IP
+  sleep 1
+  /usr/local/bin/docker-fw apply 2>&1 | while read -r line; do
+    log "$line"
+  done
+done

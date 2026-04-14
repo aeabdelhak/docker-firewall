@@ -1,0 +1,621 @@
+#!/usr/bin/env bash
+# docker-fw — IP-based access control for Docker container ports
+# Solves the Docker/UFW iptables bypass problem via DOCKER-USER chain
+# https://github.com/neurodental/docker-firewall
+
+set -euo pipefail
+
+# ─── Constants ────────────────────────────────────────────────────────────────
+CONF_DIR="/etc/docker-firewall"
+RULES_CONF="${CONF_DIR}/rules.conf"
+RULES_SH="${CONF_DIR}/rules.sh"
+CHAIN="DOCKER-USER"
+VERSION="1.0.0"
+
+# ─── Colors ───────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
+
+ok()   { echo -e "${GREEN}✓${RESET} $*"; }
+err()  { echo -e "${RED}✗ Error:${RESET} $*" >&2; }
+warn() { echo -e "${YELLOW}⚠${RESET} $*"; }
+info() { echo -e "${CYAN}→${RESET} $*"; }
+
+# ─── Root check ───────────────────────────────────────────────────────────────
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    err "This command requires root. Re-run with sudo."
+    exit 1
+  fi
+}
+
+# ─── iptables helpers ─────────────────────────────────────────────────────────
+# Returns 0 if the system has ip6tables and IPv6 forwarding
+has_ipv6() {
+  command -v ip6tables &>/dev/null && \
+    [[ -f /proc/sys/net/ipv6/conf/all/forwarding ]]
+}
+
+# Run a command for both iptables and (optionally) ip6tables
+ipt() {
+  iptables "$@"
+  if has_ipv6; then
+    ip6tables "$@" 2>/dev/null || true
+  fi
+}
+
+# Ensure DOCKER-USER chain exists and is linked into FORWARD
+ensure_chain() {
+  # Create chain if missing
+  if ! iptables -n -L "$CHAIN" &>/dev/null; then
+    warn "DOCKER-USER chain missing — creating and wiring into FORWARD"
+    iptables -N "$CHAIN"
+    iptables -I FORWARD -j "$CHAIN"
+    # Ensure a RETURN at bottom so unmatched packets continue
+    iptables -A "$CHAIN" -j RETURN
+  fi
+  if has_ipv6; then
+    if ! ip6tables -n -L "$CHAIN" &>/dev/null 2>&1; then
+      ip6tables -N "$CHAIN" 2>/dev/null || true
+      ip6tables -I FORWARD -j "$CHAIN" 2>/dev/null || true
+      ip6tables -A "$CHAIN" -j RETURN 2>/dev/null || true
+    fi
+  fi
+}
+
+# Check if an iptables rule already exists (returns 0 if exists)
+rule_exists() {
+  local table_args=("$@")
+  iptables -C "${table_args[@]}" 2>/dev/null
+}
+
+# ─── IP validation ────────────────────────────────────────────────────────────
+validate_ip() {
+  local ip="$1"
+  # IPv4 with optional CIDR
+  if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; then
+    return 0
+  fi
+  # IPv6 with optional prefix
+  if [[ "$ip" =~ : ]]; then
+    return 0
+  fi
+  err "Invalid IP address: $ip"
+  exit 1
+}
+
+# ─── Container IP resolution ──────────────────────────────────────────────────
+# Returns all IPs for a container across all networks, newline-separated
+get_container_ips() {
+  local container="$1"
+  local ips
+  ips=$(docker inspect --format \
+    '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{"\n"}}{{.GlobalIPv6Address}}{{"\n"}}{{end}}' \
+    "$container" 2>/dev/null | grep -v '^$' || true)
+  echo "$ips"
+}
+
+container_running() {
+  local container="$1"
+  docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null | grep -q "true"
+}
+
+# ─── rules.conf management ────────────────────────────────────────────────────
+ensure_conf() {
+  mkdir -p "$CONF_DIR"
+  touch "$RULES_CONF"
+}
+
+# Encode a rule line: ACTION IP TARGET [PORT]
+# TARGET is "all" or container name
+encode_rule() {
+  echo "$*"
+}
+
+rule_exists_in_conf() {
+  local pattern="$1"
+  grep -qxF "$pattern" "$RULES_CONF" 2>/dev/null
+}
+
+add_rule_to_conf() {
+  local rule="$1"
+  ensure_conf
+  if ! rule_exists_in_conf "$rule"; then
+    echo "$rule" >> "$RULES_CONF"
+  fi
+}
+
+remove_rule_from_conf() {
+  local pattern="$1"
+  ensure_conf
+  local tmpfile
+  tmpfile=$(mktemp)
+  grep -vxF "$pattern" "$RULES_CONF" > "$tmpfile" || true
+  mv "$tmpfile" "$RULES_CONF"
+}
+
+# ─── iptables rule insertion ──────────────────────────────────────────────────
+# Insert a rule at a specific position (1-based), checking for duplicates first
+insert_rule_at() {
+  local pos="$1"; shift
+  local args=("$@")
+  if ! rule_exists "$CHAIN" "${args[@]}"; then
+    iptables -I "$CHAIN" "$pos" "${args[@]}"
+  fi
+}
+
+append_rule() {
+  local args=("$@")
+  # Insert before the last RETURN rule
+  local chain_len
+  chain_len=$(iptables -n -L "$CHAIN" --line-numbers | tail -n +3 | wc -l)
+  if ! rule_exists "$CHAIN" "${args[@]}"; then
+    # Insert before the RETURN at position chain_len
+    if [[ $chain_len -gt 0 ]]; then
+      iptables -I "$CHAIN" "$chain_len" "${args[@]}"
+    else
+      iptables -A "$CHAIN" "${args[@]}"
+    fi
+  fi
+}
+
+# ─── Apply a single rule from parsed components ───────────────────────────────
+apply_single_rule() {
+  local action="$1"   # ALLOW or DENY
+  local src_ip="$2"
+  local target="$3"   # container name or "all"
+  local port="${4:-}"
+
+  local ipt_action
+  [[ "$action" == "ALLOW" ]] && ipt_action="ACCEPT" || ipt_action="DROP"
+
+  ensure_chain
+
+  if [[ "$target" == "all" ]]; then
+    # Global rule: -s <ip> -j DROP/ACCEPT
+    if [[ "$action" == "ALLOW" ]]; then
+      # Global ALLOW: insert at pos 1 (top)
+      if ! rule_exists "$CHAIN" -s "$src_ip" -j ACCEPT; then
+        iptables -I "$CHAIN" 1 -s "$src_ip" -j ACCEPT
+        if has_ipv6 && [[ "$src_ip" =~ : ]]; then
+          ip6tables -I "$CHAIN" 1 -s "$src_ip" -j ACCEPT 2>/dev/null || true
+        fi
+      fi
+    else
+      # Global DENY: insert after any global ACCEPTs
+      local insert_pos
+      insert_pos=$(global_accept_count)
+      insert_pos=$((insert_pos + 1))
+      if ! rule_exists "$CHAIN" -s "$src_ip" -j DROP; then
+        iptables -I "$CHAIN" "$insert_pos" -s "$src_ip" -j DROP
+        if has_ipv6 && [[ "$src_ip" =~ : ]]; then
+          ip6tables -I "$CHAIN" "$insert_pos" -s "$src_ip" -j DROP 2>/dev/null || true
+        fi
+      fi
+    fi
+    return 0
+  fi
+
+  # Per-container-port rule
+  if [[ -z "$port" ]]; then
+    err "Port required for container-specific rules"
+    return 1
+  fi
+
+  local container_ips
+  if ! container_running "$target"; then
+    warn "Container '$target' is not running — rule saved, will apply on next 'docker-fw apply'"
+    return 0
+  fi
+
+  container_ips=$(get_container_ips "$target")
+  if [[ -z "$container_ips" ]]; then
+    warn "Could not resolve IP for container '$target' — rule saved, will apply on next 'docker-fw apply'"
+    return 0
+  fi
+
+  while IFS= read -r cip; do
+    [[ -z "$cip" ]] && continue
+    local ipt_cmd="iptables"
+    [[ "$cip" =~ : ]] && ipt_cmd="ip6tables"
+
+    if [[ "$action" == "ALLOW" ]]; then
+      # ACCEPT rule inserted before the DROP rule for this port
+      if ! $ipt_cmd -C "$CHAIN" -s "$src_ip" -d "$cip" -p tcp --dport "$port" -j ACCEPT 2>/dev/null; then
+        # Find position: after global rules, before any DROP for this port
+        local drop_pos
+        drop_pos=$(find_drop_pos "$cip" "$port" "$ipt_cmd")
+        $ipt_cmd -I "$CHAIN" "$drop_pos" -s "$src_ip" -d "$cip" -p tcp --dport "$port" -j ACCEPT
+      fi
+      # Insert DROP for remaining IPs at this port (deny all others)
+      if ! $ipt_cmd -C "$CHAIN" -d "$cip" -p tcp --dport "$port" -j DROP 2>/dev/null; then
+        $ipt_cmd -A "$CHAIN" -d "$cip" -p tcp --dport "$port" -j DROP 2>/dev/null || \
+          $ipt_cmd -I "$CHAIN" "$(chain_len "$ipt_cmd")" -d "$cip" -p tcp --dport "$port" -j DROP
+      fi
+    else
+      # DENY: INSERT DROP for this specific IP+container+port
+      if ! $ipt_cmd -C "$CHAIN" -s "$src_ip" -d "$cip" -p tcp --dport "$port" -j DROP 2>/dev/null; then
+        local insert_pos
+        insert_pos=$(after_global_rules "$ipt_cmd")
+        $ipt_cmd -I "$CHAIN" "$insert_pos" -s "$src_ip" -d "$cip" -p tcp --dport "$port" -j DROP
+      fi
+    fi
+  done <<< "$container_ips"
+}
+
+# Count global ACCEPT rules (-s <ip> -j ACCEPT without -d)
+global_accept_count() {
+  iptables -n -L "$CHAIN" --line-numbers 2>/dev/null | \
+    awk '$NF=="ACCEPT" && /^[0-9]/ && !/dpt:/' | \
+    grep -v 'destination' | wc -l || echo 0
+}
+
+# Position after all global rules (global ACCEPTs + global DROPs)
+after_global_rules() {
+  local ipt_cmd="${1:-iptables}"
+  local count
+  count=$($ipt_cmd -n -L "$CHAIN" --line-numbers 2>/dev/null | \
+    awk '$NF ~ /^(ACCEPT|DROP)$/ && /^[0-9]/ && !/dpt:/' | \
+    grep -v 'destination' | wc -l || echo 0)
+  echo $((count + 1))
+}
+
+# Find position to insert a new ACCEPT for a specific container+port
+# (before the DROP rule for that port, if it exists)
+find_drop_pos() {
+  local cip="$1" port="$2" ipt_cmd="${3:-iptables}"
+  local pos
+  pos=$($ipt_cmd -n -L "$CHAIN" --line-numbers 2>/dev/null | \
+    awk -v cip="$cip" -v port="$port" '
+      /^[0-9]/ && $NF=="DROP" && $0 ~ cip && $0 ~ "dpt:"port {print $1; exit}
+    ' || true)
+  if [[ -n "$pos" ]]; then
+    echo "$pos"
+  else
+    # No DROP yet; insert before the RETURN
+    chain_len "$ipt_cmd"
+  fi
+}
+
+chain_len() {
+  local ipt_cmd="${1:-iptables}"
+  local len
+  len=$($ipt_cmd -n -L "$CHAIN" --line-numbers 2>/dev/null | \
+    tail -n +3 | wc -l || echo 1)
+  echo $((len > 0 ? len : 1))
+}
+
+# ─── Flush DOCKER-USER (keeping the final RETURN) ─────────────────────────────
+flush_docker_user() {
+  ensure_chain
+  # Delete all rules except RETURN
+  local num
+  while true; do
+    num=$(iptables -n -L "$CHAIN" --line-numbers 2>/dev/null | \
+      awk '$NF!="RETURN" && /^[0-9]/ {print $1}' | head -1 || true)
+    [[ -z "$num" ]] && break
+    iptables -D "$CHAIN" "$num" 2>/dev/null || break
+  done
+  if has_ipv6; then
+    while true; do
+      num=$(ip6tables -n -L "$CHAIN" --line-numbers 2>/dev/null | \
+        awk '$NF!="RETURN" && /^[0-9]/ {print $1}' | head -1 || true)
+      [[ -z "$num" ]] && break
+      ip6tables -D "$CHAIN" "$num" 2>/dev/null || break
+    done
+  fi
+}
+
+# ─── Commands ─────────────────────────────────────────────────────────────────
+
+cmd_allow() {
+  require_root
+  local src_ip="$1"
+  local target="$2"
+  local port="${3:-}"
+
+  validate_ip "$src_ip"
+
+  local rule
+  if [[ "$target" == "all" ]]; then
+    rule="ALLOW $src_ip all"
+  else
+    [[ -z "$port" ]] && { err "Usage: docker-fw allow <ip> <container> <port>"; exit 1; }
+    rule="ALLOW $src_ip $target $port"
+  fi
+
+  add_rule_to_conf "$rule"
+  apply_single_rule "ALLOW" "$src_ip" "$target" "$port"
+  regenerate_rules_sh
+
+  if [[ "$target" == "all" ]]; then
+    ok "Rule added: ALLOW $src_ip → ALL containers"
+  else
+    ok "Rule added: ALLOW $src_ip → ${target}:${port}"
+  fi
+}
+
+cmd_deny() {
+  require_root
+  local src_ip="$1"
+  local target="$2"
+  local port="${3:-}"
+
+  validate_ip "$src_ip"
+
+  local rule
+  if [[ "$target" == "all" ]]; then
+    rule="DENY $src_ip all"
+  else
+    [[ -z "$port" ]] && { err "Usage: docker-fw deny <ip> <container> <port>"; exit 1; }
+    rule="DENY $src_ip $target $port"
+  fi
+
+  add_rule_to_conf "$rule"
+  apply_single_rule "DENY" "$src_ip" "$target" "$port"
+  regenerate_rules_sh
+
+  if [[ "$target" == "all" ]]; then
+    ok "Rule added: DENY $src_ip → ALL containers"
+  else
+    ok "Rule added: DENY $src_ip → ${target}:${port}"
+  fi
+}
+
+cmd_remove() {
+  require_root
+  local src_ip="$1"
+  local target="$2"
+  local port="${3:-}"
+
+  local rule
+  if [[ "$target" == "all" ]]; then
+    rule="ALLOW $src_ip all"
+    remove_rule_from_conf "$rule"
+    rule="DENY $src_ip all"
+    remove_rule_from_conf "$rule"
+  else
+    rule="ALLOW $src_ip $target $port"
+    remove_rule_from_conf "$rule"
+    rule="DENY $src_ip $target $port"
+    remove_rule_from_conf "$rule"
+  fi
+
+  # Re-apply to rebuild iptables cleanly
+  cmd_apply_silent
+
+  ok "Rule removed: $src_ip → ${target}${port:+:$port}"
+}
+
+cmd_apply() {
+  require_root
+  info "Flushing DOCKER-USER chain..."
+  flush_docker_user
+
+  ensure_conf
+  local count=0
+
+  # Read rules in order: global first, then per-port
+  # Sort: ALLOW/DENY all first, then per-container
+  local tmpfile
+  tmpfile=$(mktemp)
+
+  # Global rules first
+  grep ' all$' "$RULES_CONF" 2>/dev/null > "$tmpfile" || true
+  # Then per-container rules
+  grep -v ' all$' "$RULES_CONF" 2>/dev/null >> "$tmpfile" || true
+
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" =~ ^# ]] && continue
+    read -ra parts <<< "$line"
+    local action="${parts[0]}"
+    local src_ip="${parts[1]}"
+    local target="${parts[2]}"
+    local port="${parts[3]:-}"
+    apply_single_rule "$action" "$src_ip" "$target" "$port"
+    count=$((count + 1))
+  done < "$tmpfile"
+
+  rm -f "$tmpfile"
+  regenerate_rules_sh
+  ok "Applied $count rule(s) from ${RULES_CONF}"
+}
+
+cmd_apply_silent() {
+  flush_docker_user
+  ensure_conf
+  local tmpfile
+  tmpfile=$(mktemp)
+  grep ' all$' "$RULES_CONF" 2>/dev/null > "$tmpfile" || true
+  grep -v ' all$' "$RULES_CONF" 2>/dev/null >> "$tmpfile" || true
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" =~ ^# ]] && continue
+    read -ra parts <<< "$line"
+    apply_single_rule "${parts[0]}" "${parts[1]}" "${parts[2]}" "${parts[3]:-}" 2>/dev/null || true
+  done < "$tmpfile"
+  rm -f "$tmpfile"
+  regenerate_rules_sh
+}
+
+cmd_list() {
+  ensure_conf
+
+  printf "\n${BOLD}%-8s %-18s %-20s %-6s %-16s %s${RESET}\n" \
+    "ACTION" "SOURCE IP" "TARGET" "PORT" "CONTAINER IP" "STATUS"
+  printf '%s\n' "$(printf '%.0s─' {1..80})"
+
+  if [[ ! -s "$RULES_CONF" ]]; then
+    echo -e "  ${DIM}No rules configured.${RESET}"
+    echo
+    return
+  fi
+
+  while IFS= read -r line; do
+    [[ -z "$line" || "$line" =~ ^# ]] && continue
+    read -ra parts <<< "$line"
+    local action="${parts[0]}"
+    local src_ip="${parts[1]}"
+    local target="${parts[2]}"
+    local port="${parts[3]:-—}"
+
+    local color="$RESET"
+    [[ "$action" == "ALLOW" ]] && color="$GREEN"
+    [[ "$action" == "DENY" ]]  && color="$RED"
+
+    local container_ip="—"
+    local status="${DIM}—${RESET}"
+
+    if [[ "$target" != "all" ]]; then
+      if container_running "$target" 2>/dev/null; then
+        container_ip=$(get_container_ips "$target" 2>/dev/null | head -1 || echo "?")
+        # Check iptables status
+        local ipt_action
+        [[ "$action" == "ALLOW" ]] && ipt_action="ACCEPT" || ipt_action="DROP"
+        if [[ "$container_ip" != "?" ]] && iptables -C "$CHAIN" \
+            -s "$src_ip" -d "$container_ip" -p tcp --dport "$port" -j "$ipt_action" 2>/dev/null; then
+          status="${GREEN}active${RESET}"
+        else
+          status="${YELLOW}stale${RESET}"
+        fi
+      else
+        container_ip="(not running)"
+        status="${DIM}pending${RESET}"
+      fi
+    else
+      # Global rule: check in iptables
+      local ipt_action
+      [[ "$action" == "ALLOW" ]] && ipt_action="ACCEPT" || ipt_action="DROP"
+      if iptables -C "$CHAIN" -s "$src_ip" -j "$ipt_action" 2>/dev/null; then
+        status="${GREEN}active${RESET}"
+      else
+        status="${YELLOW}stale${RESET}"
+      fi
+    fi
+
+    printf "${color}%-8s${RESET} %-18s %-20s %-6s %-16s %b\n" \
+      "$action" "$src_ip" "$target" "$port" "$container_ip" "$status"
+  done < "$RULES_CONF"
+  echo
+}
+
+cmd_status() {
+  echo -e "\n${BOLD}docker-firewall v${VERSION} — Status${RESET}\n"
+
+  # Check iptables availability
+  if ! command -v iptables &>/dev/null; then
+    err "iptables not found"
+    exit 1
+  fi
+
+  # Check DOCKER-USER chain
+  if iptables -n -L "$CHAIN" &>/dev/null; then
+    ok "DOCKER-USER chain exists"
+  else
+    warn "DOCKER-USER chain missing (run: docker-fw apply)"
+  fi
+
+  # Show chain contents
+  echo -e "\n${BOLD}DOCKER-USER chain (iptables):${RESET}"
+  iptables -n -L "$CHAIN" --line-numbers -v 2>/dev/null | \
+    sed 's/^/  /' || echo "  (empty or unavailable)"
+
+  if has_ipv6; then
+    echo -e "\n${BOLD}DOCKER-USER chain (ip6tables):${RESET}"
+    ip6tables -n -L "$CHAIN" --line-numbers -v 2>/dev/null | \
+      sed 's/^/  /' || echo "  (empty or unavailable)"
+  fi
+
+  # Systemd service status
+  echo -e "\n${BOLD}Systemd service:${RESET}"
+  if systemctl is-enabled docker-firewall.service &>/dev/null 2>&1; then
+    local svc_state
+    svc_state=$(systemctl is-active docker-firewall.service 2>/dev/null || echo "unknown")
+    ok "docker-firewall.service is enabled (${svc_state})"
+  else
+    warn "docker-firewall.service is not enabled (persistence may not work)"
+  fi
+
+  # Rules summary
+  local rule_count=0
+  [[ -f "$RULES_CONF" ]] && rule_count=$(grep -c '^[^#]' "$RULES_CONF" 2>/dev/null || echo 0)
+  echo -e "\n${BOLD}Configured rules:${RESET} ${rule_count}"
+  [[ $rule_count -gt 0 ]] && cmd_list
+}
+
+# ─── Regenerate /etc/docker-firewall/rules.sh ─────────────────────────────────
+regenerate_rules_sh() {
+  ensure_conf
+  cat > "$RULES_SH" << 'SCRIPT_HEADER'
+#!/usr/bin/env bash
+# Auto-generated by docker-fw — do not edit manually
+# Re-run: docker-fw apply
+set -euo pipefail
+SCRIPT_HEADER
+
+  echo "exec /usr/local/bin/docker-fw apply" >> "$RULES_SH"
+  chmod +x "$RULES_SH"
+}
+
+# ─── Usage ────────────────────────────────────────────────────────────────────
+usage() {
+  cat << EOF
+${BOLD}docker-fw${RESET} v${VERSION} — Docker container firewall via DOCKER-USER chain
+
+${BOLD}USAGE${RESET}
+  docker-fw allow  <ip> <container> <port>   Allow IP to container:port
+  docker-fw allow  <ip> all                  Allow IP to ALL containers
+  docker-fw deny   <ip> <container> <port>   Block IP from container:port
+  docker-fw deny   <ip> all                  Block IP from ALL containers
+  docker-fw remove <ip> <container|all> [port]  Remove a rule
+  docker-fw list                             List all rules with status
+  docker-fw apply                            Re-apply all rules (idempotent)
+  docker-fw status                           Show chain and service status
+
+${BOLD}EXAMPLES${RESET}
+  docker-fw deny  203.0.113.5 portainer 9001
+  docker-fw allow 10.0.0.0/8 myapp 3000
+  docker-fw deny  1.2.3.4 all
+  docker-fw apply
+
+${BOLD}FILES${RESET}
+  ${RULES_CONF}   Rule definitions
+  ${RULES_SH}     Auto-generated apply script
+  /etc/systemd/system/docker-firewall.service
+
+${DIM}Rules are applied to the iptables DOCKER-USER chain, which is evaluated
+before Docker's own DOCKER chain — bypassing the UFW/Docker iptables conflict.${RESET}
+EOF
+}
+
+# ─── Main dispatcher ──────────────────────────────────────────────────────────
+main() {
+  case "${1:-}" in
+    allow)
+      shift
+      [[ $# -lt 2 ]] && { err "Usage: docker-fw allow <ip> <container|all> [port]"; exit 1; }
+      cmd_allow "$@"
+      ;;
+    deny)
+      shift
+      [[ $# -lt 2 ]] && { err "Usage: docker-fw deny <ip> <container|all> [port]"; exit 1; }
+      cmd_deny "$@"
+      ;;
+    remove)
+      shift
+      [[ $# -lt 2 ]] && { err "Usage: docker-fw remove <ip> <container|all> [port]"; exit 1; }
+      cmd_remove "$@"
+      ;;
+    list)    cmd_list ;;
+    apply)   cmd_apply ;;
+    status)  cmd_status ;;
+    version) echo "docker-fw v${VERSION}" ;;
+    help|--help|-h|"") usage ;;
+    *)
+      err "Unknown command: ${1}"
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,21 @@
+[Unit]
+Description=Docker Firewall — DOCKER-USER chain rules
+Documentation=https://github.com/neurodental/docker-firewall
+# Run after Docker is up so containers are accessible for IP resolution
+After=network-online.target docker.service
+Requires=docker.service
+# Also re-run if Docker restarts
+BindsTo=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/etc/docker-firewall/rules.sh
+ExecReload=/etc/docker-firewall/rules.sh
+# Give Docker 5 seconds to finish starting containers
+ExecStartPre=/bin/sleep 2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
